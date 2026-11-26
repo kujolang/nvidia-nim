@@ -9,6 +9,8 @@ host/model configuration for hosted or self-managed NIM endpoints.
 
 ## Install
 
+The current source requires Kujo 1.6.0 or later. The commands below install the published v0.1.1 release.
+
 ```bash
 kujo kennel add github:kujolang/nvidia-nim@v0.1.1
 kujo kennel install
@@ -69,8 +71,7 @@ print(result["text"])
 
 ## Authentication and security
 
-Set `NVIDIA_API_KEY`. Authorization is sent only to approved HTTPS hosts;
-embedded credentials and secret leakage are rejected or redacted.
+Set `NVIDIA_API_KEY` for NVIDIA-hosted NIM. For a self-managed HTTPS endpoint, provide its own key explicitly through native `create_client` or the SDK client when the deployment requires authentication. The hosted key is scoped to the NVIDIA origin. Both clients disable redirects.
 
 ## Testing and docs
 

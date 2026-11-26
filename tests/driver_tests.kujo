@@ -1,2 +1,68 @@
-test_setup { from src.provider import nvidia_nim_provider, nvidia_nim_driver }
+test_setup { from src.provider import nvidia_nim_provider, nvidia_nim_driver; from src.ai_sdk import create_client, chat_completion, chat_completion_stream }
 test "driver encodes compatible chat" { p := nvidia_nim_provider({"model": "m"}); d := nvidia_nim_driver(); assert_equal(d["version"], "1.0.0"); assert_equal(d["encode_chat"]({"provider": p, "messages": [], "resolved_options": {}})["url"], "https://integrate.api.nvidia.com/v1/chat/completions") }
+
+test "SDK forwards tools, structured format and inference limits" {
+    provider := nvidia_nim_provider({"base_url":"https://nim.internal.example/v1/","model":"fixture"})
+    assert_equal(provider["api_key_env"],"")
+    assert_true(nvidia_nim_driver()["describe"](provider)["auth"]["allow_anonymous"])
+    client := create_client(provider,"")
+    transport := func(url,options) {
+        assert_equal(url,"https://nim.internal.example/v1/chat/completions")
+        assert_equal(options["redirects"],"none")
+        assert_equal(has_key(options["_headers"],"Authorization"),0)
+        body := parse_json(options["_body"])
+        assert_equal(body["max_tokens"],144)
+        assert_equal(body["tool_choice"],"auto")
+        assert_equal(body["response_format"]["type"],"json_object")
+        assert_equal(body["messages"][1]["tool_call_id"],"first-call")
+        assert_equal(body["tools"][0]["function"]["name"],"lookup")
+        return Ok({"_status":200,"_body":"{\"id\":\"response\",\"choices\":[{\"message\":{\"content\":\"{}\",\"tool_calls\":null},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}"})
+    }
+    messages := [{"role":"assistant","content":"","tool_calls":[{"id":"first-call","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","content":"ok","tool_call_id":"first-call"}]
+    tools := [{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]
+    options := {"transport":transport,"max_retries":0,"max_tokens":144,"tools":tools,"tool_choice":"auto","response_format":{"type":"json_object"}}
+    result := chat_completion(client,messages,options)
+    assert_true(result["ok"])
+    assert_equal(result["request_id"],"response")
+    assert_equal(result["usage"]["total_tokens"],6)
+    assert_equal(result["tool_calls"],[])
+}
+
+test "SDK protects a hosted bearer and preserves terminal SSE receipts" {
+    provider := nvidia_nim_provider({"model":"fixture"})
+    assert_false(nvidia_nim_driver()["describe"](provider)["auth"]["allow_anonymous"])
+    client := create_client(provider,"fixture-token")
+    transport := func(url,options) {
+        assert_equal(url,"https://integrate.api.nvidia.com/v1/chat/completions")
+        assert_equal(options["redirects"],"none")
+        assert_equal(options["_headers"]["Authorization"],"Bearer fixture-token")
+        assert_equal(has_key(options["_headers"],"Host"),0)
+        body := parse_json(options["_body"])
+        assert_true(body["stream_options"]["include_usage"])
+        return Ok({"_status":200,"_stream_chunks":[
+            "data: {\"id\":\"nim-request\",\"choices\":[{\"delta\":{\"content\":\"hello\",\"tool_calls\":[{\"index\":0,\"id\":\"function-1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\"}}]},\"finish_reason\":null}]}\r",
+            "\n\r\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\r\n\r\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2,\"total_tokens\":6}}\n\n",
+            "data: [DONE]\n\n",
+        ]})
+    }
+    opts := {"transport":transport,"max_retries":0,"headers":{"Authorization":"Bearer incorrect","Host":"fixture.example"},"stream_options":{"include_usage":true}}
+    result := chat_completion_stream(client,[{"role":"user","content":"hello"}],opts,null)
+    assert_true(result["ok"])
+    assert_equal(result["request_id"],"nim-request")
+    assert_equal(result["output_text"],"hello")
+    assert_equal(result["finish_reason"],"tool_calls")
+    assert_equal(result["tool_calls"][0]["function"]["arguments"],"{}")
+    assert_equal(result["usage"]["total_tokens"],6)
+}
+
+test "SDK rejects partial streams and keeps native error messages and codes" {
+    driver := nvidia_nim_driver()
+    assert_false(driver["decode_chat"]({"fallback_model":"fixture","data":{"choices":[]}})["ok"])
+    assert_false(driver["decode_stream"]({"chunks":[],"body_text":"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n"})["ok"])
+    assert_false(driver["decode_stream"]({"chunks":[],"body_text":"data: not-json\n\ndata: [DONE]\n\n"})["ok"])
+    outcome := driver["decode_error"]({"status_code":401,"data":{"error":{"message":"denied","code":"invalid_token"}}})
+    assert_equal(outcome["category"],"auth")
+    assert_equal(outcome["message"],"denied")
+    assert_equal(outcome["provider_code"],"invalid_token")
+}

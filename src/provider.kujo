@@ -1,10 +1,141 @@
-func get(o, k, f) { if type(o) == "dict" && has_key(o, k) { return o[k] }; return f }
-func provider_impl(config) { if type(config) != "dict" { config := {} }; return {"name": "nvidia-nim", "base_url": get(config, "base_url", "https://integrate.api.nvidia.com/v1"), "chat_path": "/chat/completions", "api_key_env": "NVIDIA_API_KEY", "default_model": get(config, "model", ""), "capabilities": {"streaming": true, "tool_calls": true, "json_mode": true}, "driver": driver()} }
-func describe(p) { return {"id": "nvidia-nim-openai-compatible", "protocol": "nim-openai-compatible", "auth": {"mode": "bearer"}, "capabilities": p["capabilities"]} }
-func validate(p) { if type(p) != "dict" || get(p, "base_url", "") == "" { return {"ok": false, "errors": [{"field": "base_url", "message": "NIM base URL required."}] } }; return {"ok": true, "errors": []} }
-func encode_chat(ctx) { o := ctx["resolved_options"]; return {"url": ctx["provider"]["base_url"] + "/chat/completions", "method": "POST", "headers": {"Content-Type": "application/json"}, "protected_headers": ["Authorization", "Content-Type"], "body": to_json({"model": get(o, "model", ctx["provider"]["default_model"]), "messages": ctx["messages"], "stream": get(o, "stream", false)}), "stream_mode": get(o, "stream", false)} }
-func decode_chat(ctx) { d := ctx["data"]; cs := get(d, "choices", []); first := {}; if len(cs) > 0 { first := cs[0] }; m := get(first, "message", {}); u := get(d, "usage", {}); return {"ok": true, "request_id": get(d, "id", ""), "model": get(d, "model", ctx["fallback_model"]), "output_text": get(m, "content", ""), "finish_reason": get(first, "finish_reason", "stop"), "tool_calls": get(m, "tool_calls", []), "usage": {"input_tokens": get(u, "prompt_tokens", 0), "output_tokens": get(u, "completion_tokens", 0), "total_tokens": get(u, "total_tokens", 0)}, "raw_provider": d} }
-func decode_error(ctx) { d := ctx["data"]; if type(d) != "dict" || has_key(d, "error") == 0 { return {"ok": false, "matched": false} }; return {"ok": false, "matched": true, "category": "provider", "message": get(d, "error", "NIM request failed"), "provider_code": "nvidia_nim_error", "raw_provider": d} }
-func driver() { return {"contract": "ai-sdk-provider-driver", "version": "1.0.0", "id": "nvidia-nim-openai-compatible", "describe": describe, "validate": validate, "encode_chat": encode_chat, "decode_chat": decode_chat, "decode_error": decode_error} }
+from src.nvidia_nim import nim_endpoint, nim_base, nim_hosted, nim_parse_stream, nim_provider_error, nim_failure_message
+from src.ai_sdk import normalize_non_stream_success, normalize_stream_success
+
+func get(value,key,fallback) {
+    if type(value) == "dict" && has_key(value,key) { return value[key] }
+    return fallback
+}
+
+func provider_impl(config) {
+    base := nim_endpoint(get(config,"base_url",nim_base))
+    hosted := nim_hosted(base)
+    key_env := ""
+    if hosted { key_env = "NVIDIA_API_KEY" }
+    return {
+        "name":"nvidia-nim",
+        "base_url":base,"chat_path":"/chat/completions","allow_anonymous":!hosted,
+        "default_model":get(config,"model",""),
+        "api_key_env":key_env,
+        "package_provider":true,
+        "stream_usage":false,
+        "capabilities":{"streaming":true,"tool_calls":true,"structured_output":true,"json_mode":true,"json_schema":true},
+        "driver":driver(),
+    }
+}
+
+func describe(provider) {
+    return {
+        "id":"nvidia-nim-openai-compatible",
+        "protocol":"nim-openai-compatible",
+        "auth":{"mode":"bearer","allow_anonymous":provider["allow_anonymous"]},
+        "capabilities":provider["capabilities"],
+    }
+}
+
+func validate(provider,endpoint,field) {
+    if endpoint(field(provider,"base_url","")) == "" {
+        return {"ok":false,"errors":[{"field":"base_url","message":"NIM base URL must be HTTPS."}]}
+    }
+    return {"ok":true,"errors":[]}
+}
+
+func encode_chat(context) {
+    provider := context["provider"]
+    options := get(context,"options",{})
+    resolved := context["resolved_options"]
+    prepared := get(context,"payload",{})
+    payload := {
+        "model":get(prepared,"model",get(resolved,"model",get(provider,"default_model",""))),
+        "messages":get(prepared,"messages",context["messages"]),
+        "stream":get(prepared,"stream",get(resolved,"stream",false)),
+    }
+    for key in [
+        "tools","tool_choice","response_format","temperature","top_p","max_tokens","max_completion_tokens",
+        "frequency_penalty","presence_penalty","parallel_tool_calls","stop","seed","n","logprobs","top_logprobs",
+        "stream_options","chat_template_kwargs","repetition_penalty","top_k","min_p",
+    ] {
+        if key == "stream_options" && payload["stream"] != true { continue }
+        if has_key(prepared,key) { payload[key] := prepared[key] }
+        else if has_key(resolved,key) { payload[key] := resolved[key] }
+        else if has_key(options,key) { payload[key] := options[key] }
+    }
+    headers := {"Content-Type":"application/json"}
+    if payload["stream"] == true { headers["Accept"] := "text/event-stream" }
+    return {
+        "url":provider["base_url"]+"/chat/completions",
+        "method":"POST","headers":headers,"protected_headers":["Authorization","Content-Type"],
+        "body":to_json(payload),"stream_mode":payload["stream"],
+    }
+}
+
+func decode_chat(context,normalize,field,failed) {
+    data := field(context,"data",null)
+    if type(data) != "dict" || failed(data) { return {"ok":false} }
+    choices := field(data,"choices",null)
+    if type(choices) != "array" || len(choices) == 0 || type(field(choices[0],"message",null)) != "dict" {
+        return {"ok":false}
+    }
+    result := normalize({"provider":{"name":"nvidia-nim"}},field(context,"status_code",0),data,field(context,"fallback_model",""))
+    if result["request_id"] == "" { result["request_id"] = field(context,"request_id","") }
+    if field(choices[0]["message"],"tool_calls",null) == null { result["tool_calls"] = [] }
+    if result["finish_reason"] == null { result["finish_reason"] = "" }
+    result["raw_provider"] = data
+    return result
+}
+
+func decode_error(context,field,failed,message_for) {
+    data := field(context,"data",null)
+    if !failed(data) { return {"ok":false,"matched":false} }
+    status := field(context,"status_code",0)
+    category := "provider"
+    if status == 401 || status == 403 { category = "auth" }
+    return {
+        "ok":false,"matched":true,"category":category,"message":message_for(data),
+        "provider_code":field(field(data,"error",data),"code","nvidia_nim_error"),"raw_provider":data,
+    }
+}
+
+func decode_stream(context,parse,normalize,field,failed) {
+    parsed := parse(field(context,"chunks",[]),field(context,"body_text",""))
+    if !parsed["ok"] || !parsed["complete"] || len(parsed["events"]) == 0 { return {"ok":false} }
+    events := parsed["events"]
+    terminal := false
+    for event in events {
+        if failed(event) { return {"ok":false} }
+        choices := field(event,"choices",[])
+        if type(choices) != "array" { return {"ok":false} }
+        if len(choices) > 0 {
+            reason := field(choices[0],"finish_reason","")
+            if type(reason) == "string" && reason != "" { terminal = true }
+        }
+    }
+    if !terminal { return {"ok":false} }
+    result := normalize({"provider":{"name":"nvidia-nim"}},field(context,"status_code",0),events,field(context,"fallback_model",""))
+    result["raw_provider"] = result["raw"]
+    return result
+}
+
+func driver() {
+    field := get
+    endpoint := nim_endpoint
+    failed := nim_provider_error
+    message_for := nim_failure_message
+    normalize_chat := normalize_non_stream_success
+    normalize_stream := normalize_stream_success
+    parser := nim_parse_stream
+    validate_provider := validate
+    chat_decoder := decode_chat
+    error_decoder := decode_error
+    stream_decoder := decode_stream
+    return {
+        "contract":"ai-sdk-provider-driver","version":"1.0.0","id":"nvidia-nim-openai-compatible",
+        "describe":describe,"encode_chat":encode_chat,
+        "validate":func(provider) { return validate_provider(provider,endpoint,field) },
+        "decode_chat":func(context) { return chat_decoder(context,normalize_chat,field,failed) },
+        "decode_error":func(context) { return error_decoder(context,field,failed,message_for) },
+        "decode_stream":func(context) { return stream_decoder(context,parser,normalize_stream,field,failed) },
+    }
+}
+
 export nvidia_nim_provider := provider_impl
 export nvidia_nim_driver := driver

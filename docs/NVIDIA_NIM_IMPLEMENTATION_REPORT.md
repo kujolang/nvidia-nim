@@ -7,8 +7,8 @@ configuration.
 
 ## Official API Evidence
 
-- https://docs.nvidia.com/nim/large-language-models/latest/getting-started.html
-- https://docs.api.nvidia.com/nim/reference
+- [NVIDIA NIM quickstart](https://docs.nvidia.com/nim/large-language-models/get-started/quickstart)
+- [NVIDIA NIM API reference](https://docs.nvidia.com/nim/large-language-models/reference/api-reference)
 - https://build.nvidia.com/explore/discover
 
 ## Evidence Date
@@ -36,17 +36,15 @@ Model inference, endpoint selection, bearer auth, and chat completions.
 
 ## Kujo Requirement / Dependencies
 
-Kujo `>= 1.0.2`; immutable AI SDK `github:kujolang/ai-sdk@v1.1.0`.
+The current source requires Kujo 1.6.0 or later. Kennel pins AI SDK commit `f3126dded28102f40d0ddecd50a559105c66f905`.
 
 ## Authentication / Security
 
-`NVIDIA_API_KEY` Bearer auth, HTTPS endpoint policy, embedded credential
-rejection, and redaction are fixture-covered.
+Hosted NIM uses `NVIDIA_API_KEY` by default. Self-managed HTTPS endpoints can use their own explicit key or run anonymously. Native responses enforce an 8 MiB body limit and redact the configured credential. The SDK enforces the configured origin and protected headers. Both paths disable redirects.
 
 ## Tests / Distribution
 
-Four deterministic tests pass; clean-room install, lockfile reinstall,
-installed smoke, and immutable tag evidence are completed by the release loop.
+The offline gate covers endpoint and bearer handling, malformed and escaped responses, structured requests and tool turns, and complete SSE streams with usage receipts.
 
 ## Live Validation
 
