@@ -2,3 +2,54 @@ test_setup { from src.nvidia_nim import create_client, chat }
 test "NIM compatible chat request" { c := create_client({"api_key": "fixture", "model": "meta/llama", "transport": func(url, options) { assert_equal(contains(url, "/chat/completions"), 1); assert_equal(options["_headers"]["Authorization"], "Bearer fixture"); return Ok({"_status": 200, "_body": "{\"choices\":[]}"}) }}); assert_true(chat(c, {"messages": []})["ok"]) }
 test "self-hosted HTTPS endpoint is configurable" { c := create_client({"base_url": "https://nim.internal.example", "transport": func(url, options) { return Ok({"_status": 200, "_body": "{}"}) }}); assert_true(chat(c, {})["ok"]) }
 test "unsafe endpoint is rejected" { assert_true(create_client({"base_url": "http://remote.example"})["validation_error"] != "") }
+
+test "native explicitly scopes NVIDIA credentials and stops redirects" {
+    outside := func(url,options) {
+        assert_equal(url,"https://nim.internal.example:8443/v1/chat/completions")
+        assert_equal(options["redirects"],"none")
+        assert_equal(options["max_response_bytes"],8388608)
+        assert_equal(has_key(options["_headers"],"Authorization"),0)
+        return Ok({"_status":200,"_body":"{}"})
+    }
+    private := create_client({"base_url":"https://nim.internal.example:8443/v1/","transport":outside})
+    assert_equal(private["api_key"],"")
+    assert_true(chat(private,{})["ok"])
+    hosted := create_client({"api_key":"","transport":func(url,options) { return Err("unexpected request") }})
+    response := chat(hosted,{})
+    assert_false(response["ok"])
+    assert_equal(response["message"],"NVIDIA_API_KEY is required for hosted NIM.")
+}
+
+test "native cannot send malformed endpoint or timeout inputs" {
+    transport := func(url,options) { return Err("unexpected request") }
+    for config in [
+        {"base_url":"https://nim.internal.example:65536/v1"},
+        {"base_url":"https://nim.internal.example/v1/../alt"},
+        {"base_url":"http://nim.internal.example/https://other.example"},
+        {"base_url":"https://nim.internal.example","api_key":"fixture\nkey"},
+        {"base_url":12},
+        {"api_key":"fixture","timeout":0},
+    ] {
+        config["transport"] := transport
+        result := chat(create_client(config),{})
+        assert_false(result["ok"])
+        assert_true(result["message"] != "unexpected request")
+    }
+}
+
+test "native preserves status and scrubs encoded credentials from NIM data" {
+    fixture := func(url,opts) {
+        assert_equal(opts["_headers"]["Authorization"],"Bearer fixture-secret")
+        return Ok({"_status":403,"_body":"{\"error\":{\"message\":\"fixture-\\u0073ecret denied\",\"code\":\"denied\"}}"})
+    }
+    result := chat(create_client({"api_key":"fixture-secret","transport":fixture}),{})
+    assert_false(result["ok"])
+    assert_equal(result["status_code"],403)
+    assert_equal(result["data"]["error"]["code"],"denied")
+    assert_equal(result["message"],"[REDACTED] denied")
+    assert_equal(contains(to_json(result),"fixture-secret"),0)
+    invalid := create_client({"api_key":"fixture-secret","transport":func(url,opts) {
+        return Ok({"_status":200,"_body":"<html>bad gateway</html>"})
+    }})
+    assert_false(chat(invalid,{})["ok"])
+}

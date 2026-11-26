@@ -1,17 +1,179 @@
-func get(o, k, f) { if type(o) == "dict" && has_key(o, k) { return o[k] }; return f }
-func host_of(u) { p := split(u, "/"); if len(p) >= 3 { return lower(p[2]) }; return "" }
-func redact(v, s) { if type(v) == "string" && type(s) == "string" && s != "" { return replace(v, s, "[REDACTED]") }; return v }
-func valid(u) { if type(u) != "string" || trim(u) == "" { return "NIM base URL required." }; if contains(u, "@") || contains(u, "?") || contains(u, "#") { return "NIM URL unsafe." }; if contains(lower(u), "https://") { return "" }; return "NIM remote endpoint must use HTTPS." }
-func create_client_impl(config) { if type(config) != "dict" { config := {} }; base := get(config, "base_url", "https://integrate.api.nvidia.com/v1"); key := get(config, "api_key", env("NVIDIA_API_KEY")); if type(key) != "string" { key := "" }; return {"base_url": base, "api_key": key, "model": get(config, "model", ""), "timeout": get(config, "timeout", 60.0), "transport": get(config, "transport", null), "validation_error": valid(base)} }
-func transport_for(c) { if type(get(c, "transport", null)) == "function" { return c["transport"] }; return http_request }
-func request(c, payload) {
-	if c["validation_error"] != "" { return {"ok": false, "message": c["validation_error"]} }
-	h := {"Content-Type": "application/json", "Authorization": "Bearer " + c["api_key"]}
-	result := transport_for(c)(c["base_url"] + "/chat/completions", {"method": "POST", "timeout": c["timeout"], "_headers": h, "_body": to_json(payload)})
-	match result {
-		case Err(e): { return {"ok": false, "message": redact(to_string(e), c["api_key"])} }
-		case Ok(r): { s := get(r, "_status", 0); raw := get(r, "_body", ""); d := null; try { d = parse_json(raw) } except e { d = {} }; if s < 200 || s > 299 { return {"ok": false, "status_code": s, "data": d} }; return {"ok": true, "status_code": s, "data": d} }
-	}
+CHAT_BASE := "https://integrate.api.nvidia.com/v1"
+
+func get(value, key, fallback) {
+    if type(value) == "dict" && has_key(value, key) { return value[key] }
+    return fallback
 }
+
+func endpoint(value) {
+    if type(value) != "string" { return "" }
+    url := trim(value)
+    if regex_match(url, "[\\x00-\\x20\\x7f@?#\\\\]") { return "" }
+    if !regex_match(lower(url), "^https://(?:[a-z0-9][a-z0-9.-]*|\\[[0-9a-f:.]+\\])(?::[0-9]{1,5})?(?:/[a-z0-9._~/-]*)?$") { return "" }
+    for part in split(url,"/") {
+        if part == "." || part == ".." { return "" }
+    }
+    authority := split(url,"/")[2]
+    port := regex_find_all(authority,":[0-9]{1,5}$")
+    if len(port) > 0 {
+        number := to_int(substring(port[0],1,len(port[0])))
+        if number < 1 || number > 65535 { return "" }
+    }
+    return regex_replace(url, "/+$", "")
+}
+
+func redact(text, key) {
+    if type(text) == "string" && key != "" { return replace(text, key, "[REDACTED]") }
+    return text
+}
+
+func redact_value(value, key) {
+    if key == "" { return value }
+    if type(value) == "string" { return redact(value,key) }
+    if type(value) != "dict" && type(value) != "array" { return value }
+    encoded := to_json(value)
+    key_literal := to_json(key)
+    if contains(encoded,substring(key_literal,1,len(key_literal)-1)) == 0 { return value }
+    // Inspect JSON text tokens so numbers and nested structure keep their types.
+    pattern := "\"(?:[^\"\\\\]|\\\\.)*\""
+    literals := regex_split(encoded,pattern)
+    tokens := regex_find_all(encoded,pattern)
+    output := range(0,2*len(tokens)+1)
+    for index in range(0,len(tokens)) {
+        output[2*index] = literals[index]
+        output[2*index+1] = to_json(redact(parse_json(tokens[index]),key))
+    }
+    output[2*len(tokens)] = literals[len(tokens)]
+    return parse_json(join(output,""))
+}
+
+
+func hosted(base) {
+    if base == "" { return false }
+    authority := lower(split(base,"/")[2])
+    return authority == "integrate.api.nvidia.com" || authority == "integrate.api.nvidia.com:443"
+}
+
+func create_client_impl(config) {
+    base := endpoint(get(config,"base_url",CHAT_BASE))
+    key := get(config,"api_key",null)
+    if key == null {
+        key = ""
+        if hosted(base) { key = env("NVIDIA_API_KEY") }
+    }
+    if type(key) == "null" { key = "" }
+    error := ""
+    if base == "" { error = "NIM endpoint must be HTTPS." }
+    return {
+        "base_url":base,"api_key":key,"model":get(config,"model",""),"timeout":get(config,"timeout",60.0),
+        "transport":get(config,"transport",null),"validation_error":error,
+    }
+}
+
+func chat_impl(client, options) {
+    base := endpoint(get(client,"base_url",""))
+    if base == "" { return {"ok":false,"message":"NIM endpoint must be HTTPS."} }
+    key := get(client,"api_key","")
+    if type(key) != "string" || regex_match(key,"[\\x00-\\x20\\x7f]") {
+        return {"ok":false,"message":"NIM API key must be a valid bearer value."}
+    }
+    if key == "" && hosted(base) { return {"ok":false,"message":"NVIDIA_API_KEY is required for hosted NIM."} }
+    timeout := get(client,"timeout",60.0)
+    if (type(timeout) != "int" && type(timeout) != "float") || timeout <= 0 || timeout-timeout != 0 {
+        return {"ok":false,"message":"NIM timeout must be a positive finite number."}
+    }
+    payload := options
+    if type(payload) != "dict" { payload = {} }
+    if has_key(payload,"model") == 0 { payload["model"] := get(client,"model","") }
+    transport := get(client,"transport",null)
+    if type(transport) != "function" { transport = http_request }
+    headers := {"Content-Type":"application/json"}
+    if key != "" { headers["Authorization"] := "Bearer "+key }
+    request := {"method":"POST","timeout":timeout,"redirects":"none","max_response_bytes":8388608,"_headers":headers,"_body":to_json(payload)}
+    match transport(base+"/chat/completions",request) {
+        case Err(error): { return {"ok":false,"message":redact(to_string(error),key)} }
+        case Ok(response): {
+            status := get(response,"_status",0)
+            if type(status) != "int" || status < 100 || status > 599 {
+                return {"ok":false,"message":"NIM returned an invalid HTTP status."}
+            }
+            raw := get(response,"_body","")
+            if type(raw) != "string" || byte_length(raw) > 8388608 {
+                return {"ok":false,"status_code":status,"message":"NIM returned an invalid or oversized response body."}
+            }
+            data := null
+            try { data := redact_value(parse_json(raw),key) } except error { data := null }
+            if status < 200 || status > 299 || provider_error(data) {
+                return {"ok":false,"status_code":status,"data":data,"message":failure_message(data)}
+            }
+            if type(data) != "dict" {
+                return {"ok":false,"status_code":status,"message":"NIM returned a malformed JSON response."}
+            }
+            return {"ok":true,"status_code":status,"data":data}
+        }
+        case other: { return {"ok":false,"message":"NIM transport must return a Result."} }
+    }
+}
+
+func provider_error(data) {
+    return type(data) == "dict" && has_key(data,"error")
+}
+
+func failure_message(data) {
+    failure := get(data,"error",get(data,"detail",null))
+    message := get(failure,"message",failure)
+    if type(message) == "string" && message != "" { return message }
+    return "NIM request failed."
+}
+
+func parse_stream_impl(chunks, body) {
+    failed := {"ok":false,"events":[],"complete":false}
+    combined := body
+    if type(chunks) == "array" && len(chunks) > 0 {
+        if len(chunks) > 65536 { return failed }
+        size := 0
+        for chunk in chunks {
+            if type(chunk) != "string" { return failed }
+            size = size + byte_length(chunk)
+            if size > 8388608 { return failed }
+        }
+        combined = join(chunks,"")
+    }
+    if type(combined) != "string" || byte_length(combined) > 8388608 { return failed }
+    if contains(combined,"\r") > 0 { combined = replace(replace(combined,"\r\n","\n"),"\r","\n") }
+    blocks := split(combined,"\n\n")
+    if len(blocks) > 65536 { return failed }
+    events := range(0,len(blocks))
+    count := 0
+    complete := false
+    for block in blocks {
+        data := ""
+        if starts_with(block,"data:") && contains(block,"\n") == 0 {
+            data = trim(substring(block,5,len(block)))
+        } else {
+            lines := []
+            for line in split(block,"\n") {
+                if starts_with(line,"data:") { lines = push(lines,substring(line,5,len(line))) }
+            }
+            data = trim(join(lines,"\n"))
+        }
+        if data == "" { continue }
+        if complete { return failed }
+        if data == "[DONE]" { complete = true; continue }
+        parsed := null
+        try { parsed := parse_json(data) } except error { return failed }
+        if type(parsed) != "dict" { return failed }
+        events[count] = parsed
+        count = count + 1
+    }
+    return {"ok":true,"events":slice(events,0,count),"complete":complete}
+}
+
 export create_client := create_client_impl
-export chat := func(c, options) { p := options; if type(p) != "dict" { p := {} }; if has_key(p, "model") == 0 { p["model"] := c["model"] }; return request(c, p) }
+export chat := chat_impl
+export nim_endpoint := endpoint
+export nim_base := CHAT_BASE
+export nim_hosted := hosted
+export nim_parse_stream := parse_stream_impl
+export nim_provider_error := provider_error
+export nim_failure_message := failure_message
