@@ -90,7 +90,9 @@ func chat_impl(client, options) {
     headers := {"Content-Type":"application/json"}
     if key != "" { headers["Authorization"] := "Bearer "+key }
     request := {"method":"POST","timeout":timeout,"redirects":"none","max_response_bytes":8388608,"_headers":headers,"_body":to_json(payload)}
-    match transport(base+"/chat/completions",request) {
+    result := transport(base+"/chat/completions",request)
+    if type(result) != "result" { return {"ok":false,"message":"NIM transport must return a Result."} }
+    match result {
         case Err(error): { return {"ok":false,"message":redact(to_string(error),key)} }
         case Ok(response): {
             status := get(response,"_status",0)
@@ -111,7 +113,6 @@ func chat_impl(client, options) {
             }
             return {"ok":true,"status_code":status,"data":data}
         }
-        case other: { return {"ok":false,"message":"NIM transport must return a Result."} }
     }
 }
 

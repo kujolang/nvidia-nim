@@ -53,3 +53,12 @@ test "native preserves status and scrubs encoded credentials from NIM data" {
     }})
     assert_false(chat(invalid,{})["ok"])
 }
+
+test "malformed native transport reply returns a structured failure" {
+    client := create_client({"api_key":"fixture-key","transport":func(url,options) {
+        return {"_status":200,"_body":"{}"}
+    }})
+    result := chat(client,{"model":"meta/llama"})
+    assert_false(result["ok"])
+    assert_equal(result["message"],"NIM transport must return a Result.")
+}
