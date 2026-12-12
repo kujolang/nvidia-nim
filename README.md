@@ -75,6 +75,8 @@ Set `NVIDIA_API_KEY` for NVIDIA-hosted NIM. For a self-managed HTTPS endpoint, p
 
 ## Testing and docs
 
+Install the pinned AI SDK with `kujo kennel install`, or set `AI_SDK_ROOT` to a checkout of the pinned SDK.
+
 ```bash
 bash scripts/release_quality_gate.sh
 ```
